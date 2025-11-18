@@ -5,6 +5,7 @@ mod player;
 mod projectile;
 mod skills;
 mod ui;
+mod net;
 
 use game::window_conf;
 

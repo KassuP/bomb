@@ -12,6 +12,9 @@ use crate::ui::{
     draw_charge_bar, draw_game_over_scene, draw_skill_buttons, draw_turn_timer,
     handle_skill_button_click,
 };
+use crate::net::{start_client, start_server, NetMessage};
+use std::env;
+use std::sync::mpsc::{Receiver, Sender};
 
 #[derive(Clone)]
 pub enum GamePhase {
@@ -51,6 +54,29 @@ pub async fn run_game() {
     let mut pending_shots: Vec<ShotTask> = Vec::new();
     let mut pending_turn_after_action = false;
     let mut phase = GamePhase::StartMenu;
+    // networking (optional)
+    let mut net_tx: Option<Sender<NetMessage>> = None;
+    // client-side receiver for messages from server
+    let mut net_rx_client: Option<Receiver<NetMessage>> = None;
+    // host-side server events receiver
+    let mut net_rx_server_events: Option<Receiver<crate::net::ServerEvent>> = None;
+    let mut is_host = false;
+    if let Ok(mode) = env::var("NET_MODE") {
+        let addr = env::var("NET_ADDR").unwrap_or_else(|_| "127.0.0.1:12345".to_string());
+        if mode == "host" {
+            let (tx_broadcast, rx_events) = start_server(&addr);
+            net_tx = Some(tx_broadcast);
+            net_rx_server_events = Some(rx_events);
+            is_host = true;
+            println!("Started server at {}", addr);
+        } else if mode == "client" {
+            let (tx, rx) = start_client(&addr);
+            net_tx = Some(tx);
+            net_rx_client = Some(rx);
+            is_host = false;
+            println!("Started client connecting to {}", addr);
+        }
+    }
 
     'game: loop {
         let dt = get_frame_time();
@@ -196,6 +222,98 @@ pub async fn run_game() {
                     players[idx].update(&map, dt, enable);
                 }
 
+                            // Process incoming network messages (client or host events)
+                            if is_host {
+                                if let Some(ref rx_events) = net_rx_server_events {
+                                    while let Ok(event) = rx_events.try_recv() {
+                                        match event {
+                                            crate::net::ServerEvent::ClientConnected(cid) => {
+                                                // host can use this to update UI; we will broadcast RoomInfo from game logic when appropriate
+                                                println!("client connected: {}", cid);
+                                            }
+                                            crate::net::ServerEvent::ClientDisconnected(cid) => {
+                                                println!("client disconnected: {}", cid);
+                                            }
+                                            crate::net::ServerEvent::ClientMessage { client_id, msg } => {
+                                                match msg {
+                                                    NetMessage::Join { name } => {
+                                                        // host should track joined names and broadcast RoomInfo/Assign
+                                                        // We'll push a RoomInfo broadcast by sending NetMessage::RoomInfo to net_tx
+                                                        // To avoid duplicating state in net module, the game maintains its own list per client.
+                                                        println!("Join from client {} name={}", client_id, name);
+                                                        // create and broadcast a RoomInfo/Assign via net_tx; game-level tracking done elsewhere
+                                                        // Wrap as StateSync or RoomInfo; here we forward as StateSync placeholder
+                                                        // Game will handle mapping by keeping a client->player mapping when processing joins.
+                                                        // For now, emit an event log only.
+                                                    }
+                                                    NetMessage::Shot { base_angle, angle_offsets, power, damage, owner_idx: _, origin_x, origin_y, facing } => {
+                                                        // When a client sends a shot, host should determine owner_idx mapping and
+                                                        // broadcast a Shot message with that owner_idx set so all clients apply it.
+                                                        // For now, forward the incoming shot raw as StateSync for the game to handle.
+                                                        // Game-level logic will need to map client_id -> owner_idx and push pending_shots.
+                                                        println!("Shot from client {}", client_id);
+                                                        // send an event to the game loop via a shared channel would be better;
+                                                        // since start_server only delivers events to game, game will receive this and act.
+                                                        // Already sent as event; game must inspect this event and take action. Nothing to do here.
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                if let Some(ref rx) = net_rx_client {
+                                    while let Ok(msg) = rx.try_recv() {
+                                        match msg {
+                                            NetMessage::RoomInfo { players } => {
+                                                // clients update their UI to show room player names
+                                                println!("RoomInfo: {} players", players.len());
+                                            }
+                                            NetMessage::Assign { name, owner_idx } => {
+                                                // client should check if name equals its own NET_NAME to determine assigned index
+                                                let my_name = std::env::var("NET_NAME").unwrap_or_else(|_| "Player".to_string());
+                                                if name == my_name {
+                                                    // set local owner index (for input gating)
+                                                    println!("Assigned owner_idx={} for {}", owner_idx, name);
+                                                    // store this info in game state if needed (not yet implemented)
+                                                }
+                                            }
+                                            NetMessage::Shot { base_angle, angle_offsets, power, damage, owner_idx, origin_x, origin_y, facing } => {
+                                                // client applies shots received from host
+                                                let origin = vec2(origin_x, origin_y);
+                                                if angle_offsets.is_empty() {
+                                                    pending_shots.push(ShotTask {
+                                                        time_until: 0.0,
+                                                        base_angle,
+                                                        angle_offsets: vec![0.0],
+                                                        power,
+                                                        damage,
+                                                        owner_idx,
+                                                        origin,
+                                                        facing,
+                                                    });
+                                                } else {
+                                                    for offset in angle_offsets {
+                                                        pending_shots.push(ShotTask {
+                                                            time_until: 0.0,
+                                                            base_angle,
+                                                            angle_offsets: vec![offset],
+                                                            power,
+                                                            damage,
+                                                            owner_idx,
+                                                            origin,
+                                                            facing,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+
                 if controls_enabled
                     && players[active_index].is_charging()
                     && is_key_released(KeyCode::Space)
@@ -212,29 +330,89 @@ pub async fn run_game() {
                             let (pattern, damage_multiplier) =
                                 build_shot_pattern(players[active_index].skills());
                             let damage = EXPLOSION_DAMAGE * damage_multiplier;
-                            if pattern.is_empty() {
-                                pending_shots.push(ShotTask {
-                                    time_until: 0.0,
-                                    base_angle,
-                                    angle_offsets: vec![0.0],
-                                    power: charge,
-                                    damage,
-                                    owner_idx: active_index,
-                                    origin,
-                                    facing,
-                                });
-                            } else {
-                                for (delay, offsets) in pattern {
-                                    pending_shots.push(ShotTask {
-                                        time_until: delay,
+                            // If networking is enabled, send shot messages instead of (or in addition to)
+                            // applying locally. Clients send to server and do not apply locally;
+                            // hosts apply locally and forward to client.
+                            if let Some(ref tx) = net_tx {
+                                // send shot messages for every pattern entry
+                                if pattern.is_empty() {
+                                    let msg = NetMessage::Shot {
                                         base_angle,
-                                        angle_offsets: offsets,
+                                        angle_offsets: vec![0.0],
+                                        power: charge,
+                                        damage,
+                                        owner_idx: active_index,
+                                        origin_x: origin.x,
+                                        origin_y: origin.y,
+                                        facing,
+                                    };
+                                    let _ = tx.send(msg);
+                                    // if host, also apply locally
+                                    if is_host {
+                                        pending_shots.push(ShotTask {
+                                            time_until: 0.0,
+                                            base_angle,
+                                            angle_offsets: vec![0.0],
+                                            power: charge,
+                                            damage,
+                                            owner_idx: active_index,
+                                            origin,
+                                            facing,
+                                        });
+                                    }
+                                } else {
+                                    for (delay, offsets) in pattern {
+                                        let msg = NetMessage::Shot {
+                                            base_angle,
+                                            angle_offsets: offsets.clone(),
+                                            power: charge,
+                                            damage,
+                                            owner_idx: active_index,
+                                            origin_x: origin.x,
+                                            origin_y: origin.y,
+                                            facing,
+                                        };
+                                        let _ = tx.send(msg.clone());
+                                        if is_host {
+                                            pending_shots.push(ShotTask {
+                                                time_until: delay,
+                                                base_angle,
+                                                angle_offsets: offsets,
+                                                power: charge,
+                                                damage,
+                                                owner_idx: active_index,
+                                                origin,
+                                                facing,
+                                            });
+                                        }
+                                    }
+                                }
+                            } else {
+                                // no networking: local play
+                                if pattern.is_empty() {
+                                    pending_shots.push(ShotTask {
+                                        time_until: 0.0,
+                                        base_angle,
+                                        angle_offsets: vec![0.0],
                                         power: charge,
                                         damage,
                                         owner_idx: active_index,
                                         origin,
                                         facing,
                                     });
+                                } else {
+                                    for (delay, offsets) in pattern {
+                                        pending_shots.push(ShotTask {
+                                            time_until: delay,
+                                            base_angle,
+                                            angle_offsets: offsets,
+                                            power: charge,
+                                            damage,
+                                            owner_idx: active_index,
+                                            origin,
+                                            facing,
+                                        });
+                                    }
                                 }
                             }
                             pending_turn_after_action = true;
